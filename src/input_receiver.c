@@ -16,7 +16,7 @@
 
 struct input_dev {
   int fd;
-  int keyboard, grabbed, grab_warned, dropped;
+  int keyboard, hotkeys, grabbed, grab_warned, dropped;
   dev_t rdev;
   ino_t inode;
   struct nd_input_keys keys;
@@ -32,7 +32,44 @@ static int get_bits(int fd, int ev, unsigned long *bits, size_t nbytes) {
   return ioctl(fd, EVIOCGBIT(ev, nbytes), bits);
 }
 
-static uint8_t classify_input(int fd) {
+int nd_input_local_key(unsigned code) {
+  switch (code) {
+  case KEY_POWER:
+  case KEY_POWER2:
+  case KEY_SLEEP:
+  case KEY_SUSPEND:
+  case KEY_WAKEUP:
+  case KEY_RESTART:
+  case KEY_WLAN:
+  case KEY_BLUETOOTH:
+  case KEY_UWB:
+  case KEY_WWAN:
+  case KEY_RFKILL:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+int nd_input_hotkey_device(const unsigned long *keys) {
+  /* Joystick, gamepad, digitizer and wheel buttons. */
+  for (unsigned code = BTN_JOYSTICK; code <= BTN_GEAR_UP; code++)
+    if (TEST_BIT(keys, code))
+      return 0;
+  for (unsigned code = BTN_TRIGGER_HAPPY; code <= BTN_TRIGGER_HAPPY40; code++)
+    if (TEST_BIT(keys, code))
+      return 0;
+  for (unsigned code = KEY_ESC; code <= KEY_MAX; code++) {
+    int key = code < BTN_MISC || (code >= KEY_OK && code < BTN_DPAD_UP) ||
+              (code > BTN_DPAD_RIGHT && code < BTN_TRIGGER_HAPPY);
+    if (key && TEST_BIT(keys, code) && !nd_input_local_key(code))
+      return 1;
+  }
+  return 0;
+}
+
+static uint8_t classify_input(int fd, int *hotkeys) {
+  *hotkeys = 0;
   unsigned long evbits[NBITS(EV_MAX + 1)];
   if (get_bits(fd, 0, evbits, sizeof(evbits)) < 0)
     return 0;
@@ -54,10 +91,18 @@ static uint8_t classify_input(int fd) {
 
   if (TEST_BIT(evbits, EV_KEY)) {
     unsigned long keybits[NBITS(KEY_MAX + 1)];
-    if (get_bits(fd, EV_KEY, keybits, sizeof(keybits)) >= 0 &&
-        TEST_BIT(keybits, KEY_A) && TEST_BIT(keybits, KEY_SPACE) &&
+    if (get_bits(fd, EV_KEY, keybits, sizeof(keybits)) < 0)
+      return 0;
+    if (TEST_BIT(keybits, KEY_A) && TEST_BIT(keybits, KEY_SPACE) &&
         TEST_BIT(keybits, KEY_ENTER))
       return NDC_DEV_KBM;
+    /* Brightness, mic mute and other Fn keys usually arrive through separate
+     * key-only devices such as ACPI "Video Bus", "ThinkPad Extra Buttons" or
+     * a HID "Consumer Control" interface, not through the keyboard. */
+    if (nd_input_hotkey_device(keybits)) {
+      *hotkeys = 1;
+      return NDC_DEV_KBM;
+    }
   }
   return 0;
 }
@@ -75,6 +120,10 @@ static int is_keyboard(int fd) {
 }
 
 static void set_grab(struct input_dev *d, int grab) {
+  /* Hotkey devices never type into the receiver's terminal, and they also
+   * carry the power and radio keys that must keep working on the receiver. */
+  if (d->hotkeys)
+    grab = 0;
   if (grab == d->grabbed)
     return;
   if (ioctl(d->fd, EVIOCGRAB, grab) == 0) {
@@ -108,7 +157,8 @@ static void scan_inputs(struct input_dev *devs, int grab) {
     int fd = open(g.gl_pathv[i], O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0)
       continue;
-    uint8_t cls = classify_input(fd);
+    int hotkeys;
+    uint8_t cls = classify_input(fd, &hotkeys);
     if (!cls || fstat(fd, &st) < 0) {
       close(fd);
       continue;
@@ -117,6 +167,7 @@ static void scan_inputs(struct input_dev *devs, int grab) {
     memset(d, 0, sizeof(*d));
     d->fd = fd;
     d->cls = cls;
+    d->hotkeys = hotkeys;
     d->rdev = st.st_rdev;
     d->inode = st.st_ino;
     d->keyboard = is_keyboard(fd);
@@ -132,7 +183,8 @@ static void scan_inputs(struct input_dev *devs, int grab) {
     set_grab(d, grab);
     char name[128] = "?";
     (void)ioctl(fd, EVIOCGNAME(sizeof(name)), name);
-    fprintf(stderr, "input attached: %s (%s)\n", name, d->path);
+    fprintf(stderr, "input attached: %s (%s)%s\n", name, d->path,
+            d->hotkeys ? ", hotkeys" : "");
   }
   globfree(&g);
 }
@@ -373,6 +425,11 @@ static void *input_main(void *opaque) {
           remove_input(ctx, &state, d);
           break;
         }
+        /* Hotkey devices contribute only keys, and the power and radio keys
+         * they carry stay with the receiver. */
+        if (d->hotkeys && ev.type != EV_SYN &&
+            (ev.type != EV_KEY || nd_input_local_key(ev.code)))
+          continue;
         if (ctx->prompting) {
           if (ev.type == EV_KEY &&
               nd_input_key(&state, &d->keys, d->cls, d->keyboard, ev.code,
@@ -395,6 +452,7 @@ static void *input_main(void *opaque) {
             }
             for (unsigned key = 0; key < KEY_CNT; key++) {
               if (TEST_BIT(keys, key) &&
+                  !(d->hotkeys && nd_input_local_key(key)) &&
                   nd_input_key(&state, &d->keys, d->cls, 0, key, 1) == 1)
                 (void)send_input(ctx, d->cls, EV_KEY, (uint16_t)key, 1);
             }

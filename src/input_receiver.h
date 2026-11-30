@@ -14,6 +14,11 @@ struct nd_input_state {
   unsigned short held[2][KEY_CNT];
   unsigned escape_count;
 };
+/* Power, sleep and radio keys act on the receiver machine itself. */
+int nd_input_local_key(unsigned code);
+/* Whether a device that is neither a keyboard nor a pointer has keys worth
+ * forwarding. keys is an EVIOCGBIT(EV_KEY) bitmap covering KEY_CNT bits. */
+int nd_input_hotkey_device(const unsigned long *keys);
 /* 1 = forward transition, 0 = ignore, 2 = local quit. */
 int nd_input_key(struct nd_input_state *state, struct nd_input_keys *device,
                  unsigned cls, int keyboard, unsigned code, int value);

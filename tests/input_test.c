@@ -12,7 +12,38 @@
       exit(1);                                                                 \
     }                                                                          \
   } while (0)
+#define LONG_BITS (sizeof(unsigned long) * 8u)
+static int hotkeys(const unsigned *codes, size_t count) {
+  unsigned long bits[(KEY_CNT + LONG_BITS - 1) / LONG_BITS] = {0};
+  for (size_t i = 0; i < count; i++)
+    bits[codes[i] / LONG_BITS] |= 1ul << (codes[i] % LONG_BITS);
+  return nd_input_hotkey_device(bits);
+}
+#define HOTKEYS(...)                                                           \
+  hotkeys((const unsigned[]){__VA_ARGS__},                                     \
+          sizeof((const unsigned[]){__VA_ARGS__}) / sizeof(unsigned))
+
 int main(void) {
+  /* Key sets reported by real laptop and keyboard side devices. */
+  CHECK(HOTKEYS(KEY_BRIGHTNESSDOWN, KEY_BRIGHTNESSUP, KEY_SWITCHVIDEOMODE,
+                KEY_VIDEO_NEXT, KEY_VIDEO_PREV, KEY_BRIGHTNESS_CYCLE,
+                KEY_BRIGHTNESS_AUTO, KEY_DISPLAY_OFF)); /* Video Bus */
+  CHECK(HOTKEYS(KEY_SLEEP, KEY_SUSPEND, KEY_WLAN, KEY_BLUETOOTH, KEY_F20,
+                KEY_MUTE, KEY_BRIGHTNESSUP)); /* ThinkPad Extra Buttons */
+  CHECK(HOTKEYS(BTN_0, KEY_POWER, KEY_MUTE, KEY_VOLUMEUP)); /* Consumer */
+  CHECK(!HOTKEYS(KEY_POWER));                         /* Power Button */
+  CHECK(!HOTKEYS(KEY_SLEEP));                         /* Sleep Button */
+  CHECK(!HOTKEYS(KEY_POWER, KEY_SLEEP, KEY_WAKEUP));  /* System Control */
+  CHECK(!HOTKEYS(KEY_RFKILL));                        /* Wireless hotkeys */
+  CHECK(!HOTKEYS(BTN_LEFT, BTN_RIGHT));               /* buttons only */
+  CHECK(!HOTKEYS(BTN_SOUTH, BTN_MODE, KEY_RECORD));   /* gamepad */
+  CHECK(!HOTKEYS(BTN_TOOL_PEN, BTN_STYLUS, KEY_PROG1)); /* tablet */
+  CHECK(!HOTKEYS(BTN_TRIGGER_HAPPY1, KEY_VOLUMEUP));
+  CHECK(nd_input_local_key(KEY_POWER) && nd_input_local_key(KEY_SLEEP) &&
+        nd_input_local_key(KEY_WLAN) && nd_input_local_key(KEY_RFKILL));
+  CHECK(!nd_input_local_key(KEY_BRIGHTNESSUP) && !nd_input_local_key(KEY_MUTE) &&
+        !nd_input_local_key(KEY_F20) && !nd_input_local_key(KEY_A));
+
   CHECK(nd_touch_event_valid(EV_ABS, ABS_MT_SLOT, 9));
   CHECK(!nd_touch_event_valid(EV_ABS, ABS_MT_SLOT, 10));
   CHECK(nd_touch_event_valid(EV_ABS, ABS_MT_TRACKING_ID, -1));
@@ -80,7 +111,7 @@ int main(void) {
   nd_input_terminal_restore(&terminal);
   close(slave);
   close(master);
-  puts("raw Ctrl+C, terminal restoration, Escape presses and shared key "
-       "lifetimes passed");
+  puts("hotkey devices, raw Ctrl+C, terminal restoration, Escape presses and "
+       "shared key lifetimes passed");
   return 0;
 }
