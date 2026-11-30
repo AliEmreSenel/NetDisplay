@@ -17,7 +17,8 @@ option(NETDISPLAY_BUILD_STEAMVR "Build the standalone SteamVR driver" OFF)
 if(NETDISPLAY_BUILD_SERVER OR NETDISPLAY_BUILD_CLIENT OR BUILD_TESTING)
     nd_add_transport_library()
     add_library(nd_common STATIC
-        src/power_state.c src/power_native.c src/input_receiver.c)
+        src/power_state.c src/power_native.c src/input_receiver.c
+        src/input_device.c src/input_mirror.c)
     target_link_libraries(nd_common PUBLIC nd_transport)
 endif()
 

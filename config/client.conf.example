@@ -38,9 +38,8 @@ want_input=1
 # Grab raw evdev input exclusively by default. Ctrl+C is forwarded to the
 # source; five consecutive Escape presses shut down the receiver locally.
 # Set 0 to allow simultaneous local delivery (terminal signals stay disabled).
-# Side devices that carry only Fn keys (ACPI "Video Bus", laptop hotkey drivers,
-# HID "Consumer Control") are forwarded but never grabbed, and their power,
-# sleep and radio keys stay on the receiver.
+# The source decides per device: devices it denies or marks grab=0 are never
+# grabbed, so they keep working here.
 grab_input=1
 reconnect_ms=500
 

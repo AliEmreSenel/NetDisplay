@@ -1023,7 +1023,7 @@ int main(int argc, char **argv) {
     struct nd_channel ch;
     uint8_t video_key[ND_KEY_SIZE] = {0};
     nd_channel_init(&ch, s);
-    nd_input_session(&input, &ch, 0);
+    nd_input_session(&input, &ch, 0, 0);
 
     struct client_stream_runtime streams[NDC_MAX_DISPLAYS];
     memset(streams, 0, sizeof(streams));
@@ -1036,12 +1036,14 @@ int main(int argc, char **argv) {
     uint32_t decoder_caps = nd_video_decoder_caps(cfg.vaapi_device);
     if (!decoder_caps) {
       fprintf(stderr, "no usable VAAPI hardware video decoder found\n");
-      nd_input_session(&input, NULL, 0);
+      nd_input_session(&input, NULL, 0, 0);
       close(s);
       goto retry;
     }
     struct ndc_hello hello = {
-        .flags = htonl((cfg.want_input ? NDC_FLAG_WANT_INPUT : 0) |
+        .flags = htonl((cfg.want_input
+                            ? NDC_FLAG_WANT_INPUT | NDC_FLAG_INPUT_DEVICES
+                            : 0) |
                        NDC_FLAG_PREDICTED_VIDEO |
                        (cfg.send_power ? NDC_FLAG_POWER_INFO : 0) |
                        (cfg.have_psk ? NDC_FLAG_HAVE_PSK : 0) |
@@ -1126,7 +1128,8 @@ int main(int argc, char **argv) {
         session_ok = 0;
     }
 
-    nd_input_session(&input, &ch, session_ok && input_allowed && cfg.want_input);
+    nd_input_session(&input, &ch, session_ok && input_allowed && cfg.want_input,
+                     !!(ntohl(welcome.flags) & NDC_FLAG_INPUT_DEVICES));
 
     struct nd_power_snapshot *power = NULL;
     if (session_ok && cfg.send_power && (ntohl(welcome.flags) & NDC_FLAG_POWER_INFO))
@@ -1188,6 +1191,11 @@ int main(int argc, char **argv) {
       } else if (type == NDC_PONG && len == 0) {
       } else if (type == NDC_STOP && len == 0) {
         break;
+      } else if ((type == NDC_INPUT_STATUS || type == NDC_INPUT_OUTPUT ||
+                  type == NDC_INPUT_EFFECT) &&
+                 (ntohl(welcome.flags) & NDC_FLAG_INPUT_DEVICES)) {
+        if (nd_input_output(&input, type, b, len) < 0)
+          break;
       } else if (type == NDC_DISPLAY_STATE &&
                  len == sizeof(struct ndc_display_state)) {
         struct ndc_display_state state;
@@ -1211,7 +1219,7 @@ int main(int argc, char **argv) {
         break;
     }
     free(power);
-    nd_input_session(&input, NULL, 0);
+    nd_input_session(&input, NULL, 0, 0);
     shutdown(s, SHUT_RDWR);
     close(s);
     nd_channel_clear(&ch);
