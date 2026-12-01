@@ -60,6 +60,27 @@ video_codec=auto
 # Source-side gate. A receiver cannot enable this remotely.
 input_enabled=0
 
+# Receivers mirror each of their input devices here as its own device, with
+# its own ids, buttons, axes, LEDs and force feedback, so keyboards, Fn keys,
+# touchpads, pens and gamepads behave as if plugged in locally. These rules
+# decide what each device may do:
+#   input_device=[<receiver-id>/]<device-id> allow|deny [drop=NAME,...] [grab=0]
+# The log prints a receiver's id when it connects and an input_device=<ids>
+# line for every device, ready to copy. * matches any id. A device id is more
+# specific than a receiver id, and among equally specific rules the last one
+# wins. A device no rule matches is mirrored whole.
+#   drop=  evdev names such as KEY_SLEEP or SW_LID, or a type such as EV_SW.
+#          A device with nothing left is treated as denied.
+#   grab=0 keeps a forwarded device working on the receiver too. Otherwise a
+#          grabbing receiver delivers dropped keys to neither machine.
+# Denied devices are never grabbed and keep working on the receiver.
+# Receivers filter with the same rules in client.conf before sending, so a
+# device must pass both.
+#
+# Power, sleep and radio keys and switches such as a laptop lid act on the
+# machine that sees them; this default keeps them off the source.
+input_device=* allow drop=KEY_POWER,KEY_POWER2,KEY_SLEEP,KEY_SUSPEND,KEY_WAKEUP,KEY_RESTART,KEY_WLAN,KEY_BLUETOOTH,KEY_UWB,KEY_WWAN,KEY_RFKILL,EV_SW
+
 # LOCAL lifecycle hooks only. The network protocol has no command/string field.
 # Invoked once per display. Environment: ND_PEER_IP ND_OUTPUT ND_CONNECTOR
 # ND_DISPLAY_ID ND_VIDEO_PORT ND_CONTROL_PORT ND_WIDTH ND_HEIGHT ND_REFRESH_HZ

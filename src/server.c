@@ -11,6 +11,7 @@
 #include "power_native.h"
 #include "video_sender.h"
 #include "encoder.h"
+#include "input_mirror.h"
 #include <dirent.h>
 #include <linux/input.h>
 #include "touch_input.h"
@@ -52,6 +53,7 @@ struct host_cfg {
   int password_auth;
   char connect_cmd[2048];
   char disconnect_cmd[2048];
+  struct nd_input_rules input_rules;
 };
 static void cfg_defaults(struct host_cfg *c) {
   memset(c, 0, sizeof(*c));
@@ -99,6 +101,13 @@ static void load_cfg(const char *path, struct host_cfg *c) {
       c->power_devices = atoi(v) != 0;
     else if (!strcmp(k, "input_enabled"))
       c->input_enabled = atoi(v) != 0;
+    else if (!strcmp(k, "input_device")) {
+      char error[160];
+      if (nd_input_rule_parse(&c->input_rules, v, error, sizeof(error)) < 0) {
+        fprintf(stderr, "%s in %s\n", error, path);
+        exit(2);
+      }
+    }
     else if (!strcmp(k, "qp"))
       c->rate.qp = atoi(v);
     else if (!strcmp(k, "rate_control")) {
@@ -820,6 +829,16 @@ static int run_stream_hook(const struct host_cfg *cfg, const char *peer,
   return 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
 }
 
+struct mirror_link {
+  struct nd_display_state_source *state;
+  struct nd_channel *ch;
+};
+static int mirror_send(void *opaque, uint16_t type, const void *payload,
+                       uint32_t len) {
+  struct mirror_link *link = opaque;
+  return nd_display_state_send(link->state, link->ch, type, payload, len) < 0;
+}
+
 static void *session_main(void *opaque) {
   struct session_ctx *ctx = opaque;
   const struct host_cfg *cfg = ctx->cfg;
@@ -833,6 +852,10 @@ static void *session_main(void *opaque) {
     streams[i].video_pid = -1;
   int kbm = -1, tp = -1, touch = -1, attached = 0;
   unsigned count = 0;
+  struct mirror_link link = {ctx->display_state, &ch};
+  struct nd_input_mirror mirror;
+  nd_input_mirror_init(&mirror, &cfg->input_rules, ctx->peer, ctx->serial,
+                       mirror_send, &link);
   struct nd_power_rx power_rx = {0};
   struct nd_power_sink power_sink;
   nd_power_sink_init(&power_sink);
@@ -972,7 +995,10 @@ static void *session_main(void *opaque) {
   }
 
   int input_allowed = cfg->input_enabled && (requested & NDC_FLAG_WANT_INPUT);
-  if (input_allowed) {
+  /* Receivers that announce their devices get one mirror per device
+   * instead of the shared keyboard/mouse and touchpad. */
+  int input_devices = input_allowed && (requested & NDC_FLAG_INPUT_DEVICES);
+  if (input_allowed && !input_devices) {
     kbm = create_kbm_uinput();
     tp = create_touchpad_uinput();
     if (kbm < 0 || tp < 0) {
@@ -987,6 +1013,7 @@ static void *session_main(void *opaque) {
     touch = create_touchscreen_uinput(ctx->serial);
   struct ndc_welcome welcome = {
       .flags = htonl((input_allowed ? NDC_FLAG_INPUT_ALLOWED : 0) |
+                     (input_devices ? NDC_FLAG_INPUT_DEVICES : 0) |
                      (touch >= 0 ? NDC_FLAG_TOUCHSCREEN : 0) |
                      (requested & NDC_FLAG_NETWORK_TEST) |
                      (cfg->keyframe_interval > 1 ? requested & NDC_FLAG_PREDICTED_VIDEO : 0) |
@@ -1063,15 +1090,24 @@ static void *session_main(void *opaque) {
         goto done;
       }
     }
-    struct pollfd p = {.fd = c, .events = POLLIN};
+    struct pollfd p[1 + NDC_INPUT_MAX_DEVICES];
+    p[0] = (struct pollfd){.fd = c, .events = POLLIN};
+    nfds_t polled =
+        1 + nd_input_mirror_pollfds(&mirror, p + 1, NDC_INPUT_MAX_DEVICES);
     int pr;
     do {
-      pr = poll(&p, 1, 500);
+      pr = poll(p, polled, 500);
     } while (pr < 0 && errno == EINTR);
-    if (pr < 0 || (pr > 0 && !(p.revents & POLLIN)))
+    if (pr < 0)
       goto done;
-    if (!pr)
+    /* LEDs and force feedback that applications sent to the mirrors. */
+    for (nfds_t i = 1; i < polled; i++)
+      if ((p[i].revents & POLLIN) && nd_input_mirror_output(&mirror, p[i].fd) < 0)
+        goto done;
+    if (!p[0].revents)
       continue;
+    if (!(p[0].revents & POLLIN))
+      goto done;
     uint8_t b[NDC_MAX_PAYLOAD];
     uint32_t len = sizeof(b);
     uint16_t type;
@@ -1083,6 +1119,13 @@ static void *session_main(void *opaque) {
       memcpy(&in, b, sizeof(in));
       if (inject_event(kbm, tp, touch, &in) < 0)
         goto done;
+    } else if (type >= NDC_INPUT_RECEIVER && type <= NDC_INPUT_EVENTS &&
+               input_devices) {
+      if (nd_input_mirror_message(&mirror, type, b, len) < 0) {
+        fprintf(stderr, "receiver %s sent an invalid input device message\n",
+                ctx->peer);
+        goto done;
+      }
     } else if (type >= NDC_POWER_BEGIN && type <= NDC_POWER_END &&
                cfg->power_devices && (requested & NDC_FLAG_POWER_INFO)) {
       struct nd_power_snapshot *snapshot = NULL;
@@ -1108,6 +1151,7 @@ done:
   destroy_ui(&kbm);
   destroy_ui(&tp);
   destroy_ui(&touch);
+  nd_input_mirror_clear(&mirror);
   for (unsigned i = 0; i < count; i++) {
     ndc_stop_child(&streams[i].video_pid);
     if (streams[i].lifecycle_started && cfg->disconnect_cmd[0])

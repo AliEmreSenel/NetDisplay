@@ -197,6 +197,19 @@ The receiver needs access to `/dev/input/event*`. Press and release
 **Escape five times** to stop it and restore the terminal. Input devices can be
 connected and removed while it is running.
 
+Each receiver device appears on the source as its own device, with the same
+name, vendor and product ids, axes, LEDs and force feedback. Fn keys from
+laptop side devices, gamepads with rumble, pens and touchpads therefore work as
+if plugged into the source. `input_device=` rules in `server.conf` allow, deny
+or trim each device by its id; see `config/server.conf.example`. The same
+rules in `client.conf` decide what a receiver sends at all: a device it denies
+is never announced, and keys, switches, LEDs or force feedback it drops never
+cross the network in either direction. Both example configs keep power, sleep
+and radio keys and lid switches on the machine they belong to. Receivers and
+devices keep their ids across restarts and USB ports. Sources from before this
+feature receive the old shared keyboard/mouse and touchpad instead, still
+filtered by the receiver's rules.
+
 ### Batteries and chargers
 
 The optional GPLv2 DKMS module exposes receiver batteries and chargers as

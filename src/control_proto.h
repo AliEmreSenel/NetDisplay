@@ -32,6 +32,10 @@
 #define NDC_FLAG_TOUCHSCREEN (1u << 6)
 /* Optional v6 extension: bounded prediction-aware decode and ND02 video. */
 #define NDC_FLAG_PREDICTED_VIDEO (1u << 7)
+/* Optional v7 extension: the receiver announces each input device with a
+ * stable id and full capabilities, and the source mirrors the devices its
+ * rules accept. Granted only together with NDC_FLAG_INPUT_ALLOWED. */
+#define NDC_FLAG_INPUT_DEVICES (1u << 8)
 /* Compatibility name for protocol-v5 implementations predating passwords. */
 #define NDC_FLAG_HAVE_PSK NDC_FLAG_AUTH_REQUIRED
 
@@ -97,6 +101,15 @@ enum ndc_type {
   NDC_POWER_END = 22,
   /* Outer type of every message after an authenticated handshake. */
   NDC_SEALED = 23,
+  /* NDC_FLAG_INPUT_DEVICES sessions only. */
+  NDC_INPUT_RECEIVER = 24,
+  NDC_INPUT_DEVICE = 25,
+  NDC_INPUT_AXIS = 26,
+  NDC_INPUT_REMOVE = 27,
+  NDC_INPUT_EVENTS = 28,
+  NDC_INPUT_STATUS = 29,
+  NDC_INPUT_OUTPUT = 30,
+  NDC_INPUT_EFFECT = 31,
 };
 
 enum ndc_discovery_type {
@@ -180,6 +193,110 @@ struct __attribute__((packed)) ndc_input {
   uint16_t code;
   uint16_t reserved1;
   int32_t value;
+};
+
+/* Per-device input (NDC_FLAG_INPUT_DEVICES). Ids are RFC 9562 version-8
+ * UUIDs. Bitmaps are byte arrays where bit n is bit n % 8 of byte n / 8;
+ * their sizes are fixed here, independent of the host's kernel headers. */
+#define NDC_UUID_SIZE 16u
+#define NDC_INPUT_NAME_MAX 80u
+#define NDC_INPUT_MAX_DEVICES 64u
+#define NDC_INPUT_MAX_AXES 64u
+#define NDC_INPUT_MAX_EVENTS 63u
+#define NDC_INPUT_PROP_BITS 32u
+#define NDC_INPUT_EV_BITS 32u
+#define NDC_INPUT_KEY_BITS 768u
+#define NDC_INPUT_REL_BITS 16u
+#define NDC_INPUT_ABS_BITS 64u
+#define NDC_INPUT_MSC_BITS 8u
+#define NDC_INPUT_SW_BITS 24u
+#define NDC_INPUT_LED_BITS 16u
+#define NDC_INPUT_FF_BITS 128u
+
+/* Receiver -> source, once per session before any device. A stable id for
+ * the receiver machine, which source rules can match. */
+struct __attribute__((packed)) ndc_input_receiver {
+  uint8_t uuid[NDC_UUID_SIZE];
+};
+
+/* Receiver -> source. handle names the device for the rest of the session,
+ * and axis_count NDC_INPUT_AXIS messages for it follow immediately. uuid is
+ * derived from the device's hardware ids, never from where it is plugged
+ * in. sw_state holds the current switch positions. */
+struct __attribute__((packed)) ndc_input_device {
+  uint16_t handle;
+  uint16_t bustype, vendor, product, version;
+  uint16_t ff_effects;
+  uint8_t axis_count;
+  uint8_t reserved;
+  uint8_t uuid[NDC_UUID_SIZE];
+  char name[NDC_INPUT_NAME_MAX];
+  uint8_t props[NDC_INPUT_PROP_BITS / 8];
+  uint8_t ev[NDC_INPUT_EV_BITS / 8];
+  uint8_t key[NDC_INPUT_KEY_BITS / 8];
+  uint8_t rel[NDC_INPUT_REL_BITS / 8];
+  uint8_t abs[NDC_INPUT_ABS_BITS / 8];
+  uint8_t msc[NDC_INPUT_MSC_BITS / 8];
+  uint8_t sw[NDC_INPUT_SW_BITS / 8];
+  uint8_t led[NDC_INPUT_LED_BITS / 8];
+  uint8_t ff[NDC_INPUT_FF_BITS / 8];
+  uint8_t sw_state[NDC_INPUT_SW_BITS / 8];
+};
+
+/* Receiver -> source: the range and current value of one absolute axis. */
+struct __attribute__((packed)) ndc_input_axis {
+  uint16_t handle;
+  uint16_t code;
+  int32_t value, minimum, maximum, fuzz, flat, resolution;
+};
+
+struct __attribute__((packed)) ndc_input_remove {
+  uint16_t handle;
+};
+
+struct __attribute__((packed)) ndc_input_event {
+  uint16_t type;
+  uint16_t code;
+  int32_t value;
+};
+
+/* Receiver -> source: count events of one device, normally one evdev frame
+ * ending in SYN_REPORT. Only the first count entries are sent. */
+struct __attribute__((packed)) ndc_input_events {
+  uint16_t handle;
+  uint16_t count;
+  struct ndc_input_event events[NDC_INPUT_MAX_EVENTS];
+};
+
+#define NDC_INPUT_ACCEPTED (1u << 0)
+#define NDC_INPUT_NO_GRAB (1u << 1)
+/* Source -> receiver: the source's decision for a device. The receiver
+ * sends events only for accepted devices, and grabs only those without
+ * NDC_INPUT_NO_GRAB; every other device keeps working on the receiver. */
+struct __attribute__((packed)) ndc_input_status {
+  uint16_t handle;
+  uint16_t flags;
+};
+
+/* Source -> receiver: an EV_LED or EV_FF event for the real device. EV_FF
+ * codes below FF_GAIN are effect ids from NDC_INPUT_EFFECT. */
+struct __attribute__((packed)) ndc_input_output {
+  uint16_t handle;
+  uint16_t reserved;
+  struct ndc_input_event event;
+};
+
+/* Source -> receiver: uploads a force-feedback effect, or erases it when
+ * type is 0. params holds the type-specific part of struct ff_effect as its
+ * leading 16-bit fields, in order. */
+struct __attribute__((packed)) ndc_input_effect {
+  uint16_t handle;
+  int16_t id;
+  uint16_t type;
+  uint16_t direction;
+  uint16_t trigger_button, trigger_interval;
+  uint16_t replay_length, replay_delay;
+  uint16_t params[12];
 };
 
 /* Source -> receiver. Brightness is expressed as hundredths of one percent,

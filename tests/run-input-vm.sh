@@ -7,7 +7,8 @@ IMAGE=${KERNEL_IMAGE:-/lib/modules/$RELEASE/vmlinuz}
 WORK=${NETDISPLAY_INPUT_VM_DIR:-"$ROOT/build/input-vm"}
 mkdir -p "$WORK/root/proc" "$WORK/root/sys" "$WORK/root/dev" "$WORK/root/modules"
 cc -static -pthread -O2 -Wall -Wextra -I"$ROOT/src" "$ROOT/tests/input_vm_init.c" \
-    "$ROOT/src/input_receiver.c" -o "$WORK/root/init"
+    "$ROOT/src/input_receiver.c" "$ROOT/src/input_device.c" \
+    "$ROOT/src/input_mirror.c" -o "$WORK/root/init"
 (modprobe --show-depends -S "$RELEASE" evdev; modprobe --show-depends -S "$RELEASE" uinput) \
     | awk '$1 == "insmod" && !seen[$2]++ {print $2}' > "$WORK/dependencies"
 : > "$WORK/root/modules.list"

@@ -55,6 +55,14 @@ enum ControlType: UInt16 {
     case powerProperty = 21
     case powerEnd = 22
     case sealed = 23
+    case inputReceiver = 24
+    case inputDevice = 25
+    case inputAxis = 26
+    case inputRemove = 27
+    case inputEvents = 28
+    case inputStatus = 29
+    case inputOutput = 30
+    case inputEffect = 31
 }
 enum VideoCodec: UInt16 {
     case h264 = 1
