@@ -28,6 +28,10 @@ struct nd_input_dev {
   struct nd_input_keys keys;
   /* Class for sources without per-device input; 0 if they never see it. */
   uint8_t cls;
+  /* This receiver's own rule. A local device is never read, grabbed or
+   * announced. */
+  const struct nd_input_rule *rule;
+  int local;
   char path[256];
   struct input_absinfo abs_x, abs_y, mt_x, mt_y, pressure, mt_pressure;
   int have_abs_x, have_abs_y, have_mt_x, have_mt_y, have_pressure,
@@ -91,8 +95,8 @@ static int is_keyboard(int fd) {
          TEST_BIT(bits, KEY_ENTER);
 }
 
-static void wire_bits(uint8_t *out, unsigned out_bits, const unsigned long *bits,
-                      unsigned count) {
+static void wire_bits(uint8_t *out, unsigned out_bits,
+                      const unsigned long *bits, unsigned count) {
   for (unsigned n = 0; n < count && n < out_bits; n++)
     if (TEST_BIT(bits, n))
       nd_bit_set(out, n);
@@ -141,30 +145,15 @@ static int describe(int fd, struct ndc_input_device *w) {
   int effects = 0;
   if (nd_bit_test(w->ev, EV_FF) && ioctl(fd, EVIOCGEFFECTS, &effects) == 0 &&
       effects > 0)
-    w->ff_effects = htons((uint16_t)(effects < FF_MAX_EFFECTS ? effects
-                                                              : FF_MAX_EFFECTS));
+    w->ff_effects =
+        htons((uint16_t)(effects < FF_MAX_EFFECTS ? effects : FF_MAX_EFFECTS));
   unsigned axes = 0;
-  for (unsigned code = 0; nd_bit_test(w->ev, EV_ABS) && code < NDC_INPUT_ABS_BITS;
-       code++)
+  for (unsigned code = 0;
+       nd_bit_test(w->ev, EV_ABS) && code < NDC_INPUT_ABS_BITS; code++)
     axes += nd_bit_test(w->abs, code);
   w->axis_count = (uint8_t)axes;
   /* Devices that only beep or light LEDs have nothing to send. */
-  const struct {
-    uint16_t type;
-    const uint8_t *bits;
-    unsigned size;
-  } inputs[] = {{EV_KEY, w->key, sizeof(w->key)},
-                {EV_REL, w->rel, sizeof(w->rel)},
-                {EV_ABS, w->abs, sizeof(w->abs)},
-                {EV_SW, w->sw, sizeof(w->sw)}};
-  for (unsigned i = 0; i < sizeof(inputs) / sizeof(inputs[0]); i++) {
-    if (!nd_bit_test(w->ev, inputs[i].type))
-      continue;
-    for (unsigned b = 0; b < inputs[i].size; b++)
-      if (inputs[i].bits[b])
-        return 1;
-  }
-  return 0;
+  return nd_input_device_useful(w);
 }
 
 /* Devices NetDisplay itself created, on a machine that is also a source. */
@@ -179,7 +168,7 @@ static int own_device(int fd) {
 
 static int wants_grab(const struct nd_input_context *ctx,
                       const struct nd_input_dev *d) {
-  if (!ctx->grab || ctx->prompting)
+  if (!ctx->grab || ctx->prompting || d->local || (d->rule && d->rule->no_grab))
     return 0;
   /* The source decides per device; until it has, keep the old behaviour so
    * keystrokes never reach the terminal in between. */
@@ -223,7 +212,7 @@ static int send_input(struct nd_input_context *ctx, uint8_t dev, uint16_t type,
 }
 
 static void announce(struct nd_input_context *ctx, struct nd_input_dev *d) {
-  if (!ctx->forward || !ctx->devices || d->handle)
+  if (!ctx->forward || !ctx->devices || d->handle || d->local)
     return;
   if (!++ctx->next_handle)
     ctx->next_handle = 1;
@@ -231,7 +220,8 @@ static void announce(struct nd_input_context *ctx, struct nd_input_dev *d) {
   struct ndc_input_device w = d->desc;
   w.handle = htons(d->handle);
   read_switches(d->fd, d->sw_state);
-  memcpy(w.sw_state, d->sw_state, sizeof(w.sw_state));
+  for (unsigned b = 0; b < sizeof(w.sw_state); b++)
+    w.sw_state[b] = d->sw_state[b] & w.sw[b];
   if (send_msg(ctx, NDC_INPUT_DEVICE, &w, sizeof(w)) < 0)
     return;
   for (unsigned code = 0; w.axis_count && code < NDC_INPUT_ABS_BITS; code++) {
@@ -239,15 +229,15 @@ static void announce(struct nd_input_context *ctx, struct nd_input_dev *d) {
       continue;
     struct input_absinfo a = {0};
     (void)ioctl(d->fd, EVIOCGABS(code), &a);
-    struct ndc_input_axis axis = {.handle = w.handle,
-                                  .code = htons((uint16_t)code),
-                                  .value = (int32_t)htonl((uint32_t)a.value),
-                                  .minimum = (int32_t)htonl((uint32_t)a.minimum),
-                                  .maximum = (int32_t)htonl((uint32_t)a.maximum),
-                                  .fuzz = (int32_t)htonl((uint32_t)a.fuzz),
-                                  .flat = (int32_t)htonl((uint32_t)a.flat),
-                                  .resolution =
-                                      (int32_t)htonl((uint32_t)a.resolution)};
+    struct ndc_input_axis axis = {
+        .handle = w.handle,
+        .code = htons((uint16_t)code),
+        .value = (int32_t)htonl((uint32_t)a.value),
+        .minimum = (int32_t)htonl((uint32_t)a.minimum),
+        .maximum = (int32_t)htonl((uint32_t)a.maximum),
+        .fuzz = (int32_t)htonl((uint32_t)a.fuzz),
+        .flat = (int32_t)htonl((uint32_t)a.flat),
+        .resolution = (int32_t)htonl((uint32_t)a.resolution)};
     if (send_msg(ctx, NDC_INPUT_AXIS, &axis, sizeof(axis)) < 0)
       return;
   }
@@ -265,7 +255,8 @@ static void flush_frame(struct nd_input_context *ctx, struct nd_input_dev *d) {
 
 static void queue_event(struct nd_input_context *ctx, struct nd_input_dev *d,
                         uint16_t type, uint16_t code, int value) {
-  if (!d->accepted)
+  if (!d->accepted ||
+      (type != EV_SYN && nd_input_rule_drops(d->rule, type, code)))
     return;
   d->frame.events[d->frame_count++] =
       (struct ndc_input_event){.type = htons(type),
@@ -277,7 +268,8 @@ static void queue_event(struct nd_input_context *ctx, struct nd_input_dev *d,
 }
 
 /* After SYN_DROPPED, bring the source's mirror to the device's real state. */
-static void resync_device(struct nd_input_context *ctx, struct nd_input_dev *d) {
+static void resync_device(struct nd_input_context *ctx,
+                          struct nd_input_dev *d) {
   unsigned long keys[NBITS(KEY_CNT)] = {0};
   if (ioctl(d->fd, EVIOCGKEY(sizeof(keys)), keys) >= 0)
     for (unsigned key = 0; key < KEY_CNT; key++) {
@@ -324,7 +316,8 @@ static void resync_device(struct nd_input_context *ctx, struct nd_input_dev *d) 
         queue_event(ctx, d, EV_ABS, ABS_MT_SLOT, (int)s);
         for (unsigned c = MT_FIRST; c <= MT_LAST; c++)
           if (nd_bit_test(d->desc.abs, c))
-            queue_event(ctx, d, EV_ABS, (uint16_t)c, mt[c - MT_FIRST].values[s]);
+            queue_event(ctx, d, EV_ABS, (uint16_t)c,
+                        mt[c - MT_FIRST].values[s]);
       }
       queue_event(ctx, d, EV_ABS, ABS_MT_SLOT, slot.value);
     }
@@ -382,8 +375,13 @@ static void scan_inputs(struct nd_input_context *ctx) {
     struct nd_input_dev *d = &devs[slot];
     memset(d, 0, sizeof(*d));
     d->fd = fd;
+    d->rule = ctx->rules
+                  ? nd_input_rule_match(ctx->rules, ctx->receiver, desc.uuid)
+                  : NULL;
+    d->local =
+        (d->rule && d->rule->deny) || !nd_input_device_strip(&desc, d->rule);
     d->desc = desc;
-    d->cls = classify_input(fd);
+    d->cls = d->local ? 0 : classify_input(fd);
     d->rdev = st.st_rdev;
     d->inode = st.st_ino;
     d->keyboard = is_keyboard(fd);
@@ -401,8 +399,13 @@ static void scan_inputs(struct nd_input_context *ctx) {
     set_grab(d, wants_grab(ctx, d));
     char uuid[ND_UUID_TEXT];
     nd_uuid_format(uuid, desc.uuid);
-    fprintf(stderr, "input attached: %s (%s) id %s\n", desc.name, d->path,
-            uuid);
+    const char *verdict = !d->rule           ? ""
+                          : d->rule->deny    ? ", kept local by rule "
+                          : d->local         ? ", nothing left after rule "
+                          : d->rule->no_grab ? ", not grabbed by rule "
+                                             : ", filtered by rule ";
+    fprintf(stderr, "input attached: %s (%s) input_device=%s%s%s\n", desc.name,
+            d->path, uuid, verdict, d->rule ? d->rule->match : "");
     announce(ctx, d);
   }
   globfree(&g);
@@ -608,6 +611,7 @@ static int legacy_event(struct nd_input_context *ctx,
         return -1;
       for (unsigned key = 0; key < KEY_CNT; key++) {
         if (TEST_BIT(keys, key) &&
+            !nd_input_rule_drops(d->rule, EV_KEY, (uint16_t)key) &&
             nd_input_key(state, &d->keys, d->cls, 0, key, 1) == 1)
           (void)send_input(ctx, d->cls, EV_KEY, (uint16_t)key, 1);
       }
@@ -616,6 +620,8 @@ static int legacy_event(struct nd_input_context *ctx,
     }
     return 0;
   }
+  if (ev->type != EV_SYN && nd_input_rule_drops(d->rule, ev->type, ev->code))
+    return 0;
   if (ev->type == EV_KEY) {
     int action =
         nd_input_key(state, &d->keys, d->cls, d->keyboard, ev->code, ev->value);
@@ -690,13 +696,14 @@ static void *input_main(void *opaque) {
       if (devs[i].fd < 0)
         continue;
       set_grab(&devs[i], wants_grab(ctx, &devs[i]));
-      keyboards += devs[i].keyboard;
+      keyboards += devs[i].keyboard && !devs[i].local;
     }
     ctx->paused = ctx->prompting;
     pthread_cond_broadcast(&ctx->changed);
     struct pollfd pfds[MAX_INPUT_DEVS + 1];
     for (int i = 0; i < MAX_INPUT_DEVS; i++)
-      pfds[i] = (struct pollfd){.fd = devs[i].fd, .events = POLLIN};
+      pfds[i] = (struct pollfd){.fd = devs[i].local ? -1 : devs[i].fd,
+                                .events = POLLIN};
     pfds[MAX_INPUT_DEVS] = (struct pollfd){
         .fd = ctx->terminal.active ? ctx->terminal.fd : -1, .events = POLLIN};
     pthread_mutex_unlock(&ctx->send_mutex);
@@ -725,7 +732,7 @@ static void *input_main(void *opaque) {
     int per_device = ctx->forward && ctx->devices;
     for (int i = 0; i < MAX_INPUT_DEVS && !atomic_load(&ctx->quit); i++) {
       struct nd_input_dev *d = &devs[i];
-      if (d->fd < 0)
+      if (d->fd < 0 || d->local)
         continue;
       if (pfds[i].revents & (POLLHUP | POLLERR | POLLNVAL)) {
         remove_input(ctx, &state, d);
@@ -813,7 +820,8 @@ static void apply_effect(struct nd_input_dev *d,
     return;
   }
   struct ff_effect effect;
-  if (nd_input_effect_decode(&effect, wire) < 0)
+  if (nd_input_effect_decode(&effect, wire) < 0 ||
+      !nd_bit_test(d->desc.ff, effect.type))
     return;
   effect.id = d->effects[id];
   if (ioctl(d->fd, EVIOCSFF, &effect) == 0)
@@ -838,30 +846,36 @@ int nd_input_output(struct nd_input_context *ctx, uint16_t type,
       d->no_grab = !!(flags & NDC_INPUT_NO_GRAB);
       fprintf(stderr, "input %s: %s\n", d->desc.name,
               !d->accepted ? "kept local, the source denied it"
-              : d->no_grab ? "forwarded without grabbing"
-                           : "forwarded");
+              : d->no_grab || (d->rule && d->rule->no_grab)
+                  ? "forwarded without grabbing"
+                  : "forwarded");
     }
   } else if (type == NDC_INPUT_OUTPUT &&
              len == sizeof(struct ndc_input_output)) {
     struct ndc_input_output output;
     memcpy(&output, payload, sizeof(output));
     struct nd_input_dev *d = find_handle(ctx, ntohs(output.handle));
-    uint16_t ev_type = ntohs(output.event.type), code = ntohs(output.event.code);
+    uint16_t ev_type = ntohs(output.event.type),
+             code = ntohs(output.event.code);
     int value = (int32_t)ntohl((uint32_t)output.event.value);
-    if (d && d->accepted && ev_type == EV_LED && code < LED_CNT)
+    /* Only what this receiver announced; the source cannot reach LEDs or
+     * effects a rule here dropped. */
+    if (!d || !d->accepted)
+      ;
+    else if (ev_type == EV_LED && code < NDC_INPUT_LED_BITS &&
+             nd_bit_test(d->desc.led, code))
       write_event(d, EV_LED, code, value);
-    else if (d && d->accepted && ev_type == EV_FF && code < FF_MAX_EFFECTS &&
-             d->effects[code] >= 0)
+    else if (ev_type == EV_FF && code < FF_MAX_EFFECTS && d->effects[code] >= 0)
       write_event(d, EV_FF, (uint16_t)d->effects[code], value);
-    else if (d && d->accepted && ev_type == EV_FF &&
-             (code == FF_GAIN || code == FF_AUTOCENTER))
+    else if (ev_type == EV_FF && (code == FF_GAIN || code == FF_AUTOCENTER) &&
+             nd_bit_test(d->desc.ff, code))
       write_event(d, EV_FF, code, value);
   } else if (type == NDC_INPUT_EFFECT &&
              len == sizeof(struct ndc_input_effect)) {
     struct ndc_input_effect effect;
     memcpy(&effect, payload, sizeof(effect));
     struct nd_input_dev *d = find_handle(ctx, ntohs(effect.handle));
-    if (d && d->accepted)
+    if (d && d->accepted && nd_bit_test(d->desc.ev, EV_FF))
       apply_effect(d, &effect);
   } else {
     rc = -1;
@@ -870,10 +884,12 @@ int nd_input_output(struct nd_input_context *ctx, uint16_t type,
   return rc;
 }
 
-int nd_input_start(struct nd_input_context *ctx, int grab) {
+int nd_input_start(struct nd_input_context *ctx, int grab,
+                   const struct nd_input_rules *rules) {
   memset(ctx, 0, sizeof(*ctx));
   ctx->channel = NULL;
   ctx->grab = grab;
+  ctx->rules = rules;
   ctx->owner = pthread_self();
   ctx->devs = calloc(MAX_INPUT_DEVS, sizeof(*ctx->devs));
   if (!ctx->devs)

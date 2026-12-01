@@ -26,7 +26,8 @@ nd_add_test(netdisplay-session-test session_test.c session-authentication)
 nd_add_test(netdisplay-power-test power_test.c power-telemetry)
 nd_add_test(netdisplay-input-test input_test.c receiver-input)
 nd_add_test(netdisplay-input-device-test input_device_test.c input-devices
-    "${PROJECT_SOURCE_DIR}/config/server.conf.example")
+    "${PROJECT_SOURCE_DIR}/config/server.conf.example"
+    "${PROJECT_SOURCE_DIR}/config/client.conf.example")
 
 if(NETDISPLAY_BUILD_SERVER)
     nd_add_test(netdisplay-control-test control_test.c concurrent-control-sessions

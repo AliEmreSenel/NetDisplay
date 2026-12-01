@@ -70,6 +70,7 @@ static int create_device(int keyboard) {
       CHECK(ioctl(fd, UI_SET_KEYBIT, keys[i]) == 0);
     CHECK(ioctl(fd, UI_SET_EVBIT, EV_LED) == 0);
     CHECK(ioctl(fd, UI_SET_LEDBIT, LED_CAPSL) == 0);
+    CHECK(ioctl(fd, UI_SET_LEDBIT, LED_NUML) == 0);
   } else {
     CHECK(ioctl(fd, UI_SET_EVBIT, EV_REL) == 0);
     CHECK(ioctl(fd, UI_SET_RELBIT, REL_X) == 0);
@@ -78,7 +79,8 @@ static int create_device(int keyboard) {
   }
   struct uinput_setup setup = {.id = {.bustype = BUS_USB,
                                       .vendor = 0x4e44,
-                                      .product = keyboard ? 10 : 11}};
+                                      .product = keyboard ? 10 : 11,
+                                      .version = 0x0509}};
   snprintf(setup.name, sizeof(setup.name), "NetDisplay test %s",
            keyboard ? "keyboard" : "mouse");
   CHECK(ioctl(fd, UI_DEV_SETUP, &setup) == 0);
@@ -124,7 +126,7 @@ static int expect(int fd, uint16_t type, uint16_t code, int value,
  * replies go back through the receiver's handler. */
 static struct nd_input_mirror mirror;
 static int source_fd = -1, receiver_fd = -1;
-static unsigned gamepad_announcements;
+static unsigned gamepad_announcements, secret_announcements, tilt_sent;
 
 static int mirror_send(void *opaque, uint16_t type, const void *payload,
                        uint32_t len) {
@@ -147,9 +149,16 @@ static void pump(struct nd_input_context *input, int timeout) {
   uint16_t type;
   if (p[0].revents & POLLIN) {
     CHECK(ndc_recv_plain(source_fd, &type, b, &len) > 0);
-    if (type == NDC_INPUT_DEVICE && len == sizeof(struct ndc_input_device) &&
-        !strcmp(((struct ndc_input_device *)b)->name, "NetDisplay test gamepad"))
-      gamepad_announcements++;
+    if (type == NDC_INPUT_DEVICE && len == sizeof(struct ndc_input_device)) {
+      const char *name = ((struct ndc_input_device *)b)->name;
+      gamepad_announcements += !strcmp(name, "NetDisplay test gamepad");
+      secret_announcements += !strcmp(name, "NetDisplay test secret");
+    }
+    for (uint32_t at = 4; type == NDC_INPUT_EVENTS && at + 8 <= len; at += 8) {
+      struct ndc_input_event e;
+      memcpy(&e, b + at, sizeof(e));
+      tilt_sent += ntohs(e.type) == EV_ABS && ntohs(e.code) == ABS_TILT_X;
+    }
     if (nd_input_mirror_message(&mirror, type, b, len) < 0) {
       fprintf(stderr, "source refused message type %u\n", (unsigned)type);
       CHECK(!"message accepted");
@@ -240,11 +249,26 @@ static int next_event(int fd, uint16_t type, uint16_t code, int value,
     WAIT(input, (got_ = next_event(fd, type, code, value, forbidden)) != 0);   \
     CHECK(got_ == 1);                                                          \
   } while (0)
+/* 1 when the receiver set the wanted LED on its device, -1 if it set the
+ * forbidden one first, 0 if neither has happened yet. */
+static int uinput_led(int fd, uint16_t code, int value, uint16_t forbidden) {
+  struct pollfd p = {.fd = fd, .events = POLLIN};
+  struct input_event ev;
+  while (poll(&p, 1, 0) == 1 &&
+         read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+    if (ev.type == EV_LED && ev.code == forbidden)
+      return -1;
+    if (ev.type == EV_LED && ev.code == code && ev.value == value)
+      return 1;
+  }
+  return 0;
+}
 /* Output the receiver wrote to one of its devices, seen by the uinput side. */
 static int uinput_event(int fd, uint16_t type, uint16_t code, int value) {
   struct pollfd p = {.fd = fd, .events = POLLIN};
   struct input_event ev;
-  while (poll(&p, 1, 0) == 1 && read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev))
+  while (poll(&p, 1, 0) == 1 &&
+         read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev))
     if (ev.type == type && ev.code == code && ev.value == value)
       return 1;
   return 0;
@@ -252,10 +276,11 @@ static int uinput_event(int fd, uint16_t type, uint16_t code, int value) {
 
 static int finish_uinput(int fd, const char *name, uint16_t bustype,
                          uint16_t vendor, uint16_t product, uint32_t effects) {
-  struct uinput_setup setup = {
-      .id = {.bustype = bustype, .vendor = vendor, .product = product,
-             .version = 0x0509},
-      .ff_effects_max = effects};
+  struct uinput_setup setup = {.id = {.bustype = bustype,
+                                      .vendor = vendor,
+                                      .product = product,
+                                      .version = 0x0509},
+                               .ff_effects_max = effects};
   snprintf(setup.name, sizeof(setup.name), "%s", name);
   CHECK(ioctl(fd, UI_DEV_SETUP, &setup) == 0);
   CHECK(ioctl(fd, UI_DEV_CREATE) == 0);
@@ -263,10 +288,12 @@ static int finish_uinput(int fd, const char *name, uint16_t bustype,
 }
 static void add_axis(int fd, uint16_t code, int minimum, int maximum, int fuzz,
                      int flat, int resolution) {
-  struct uinput_abs_setup axis = {
-      .code = code,
-      .absinfo = {.minimum = minimum, .maximum = maximum, .fuzz = fuzz,
-                  .flat = flat, .resolution = resolution}};
+  struct uinput_abs_setup axis = {.code = code,
+                                  .absinfo = {.minimum = minimum,
+                                              .maximum = maximum,
+                                              .fuzz = fuzz,
+                                              .flat = flat,
+                                              .resolution = resolution}};
   CHECK(ioctl(fd, UI_SET_ABSBIT, code) == 0);
   CHECK(ioctl(fd, UI_ABS_SETUP, &axis) == 0);
 }
@@ -317,6 +344,20 @@ static int create_buttons(void) {
         ioctl(fd, UI_SET_KEYBIT, KEY_WLAN) == 0 &&
         ioctl(fd, UI_SET_KEYBIT, KEY_F20) == 0);
   return finish_uinput(fd, "NetDisplay test buttons", BUS_HOST, 0x4e44, 30, 0);
+}
+static int create_secret(void) {
+  int fd = open("/dev/uinput", O_RDWR | O_CLOEXEC);
+  CHECK(fd >= 0);
+  CHECK(ioctl(fd, UI_SET_EVBIT, EV_KEY) == 0 &&
+        ioctl(fd, UI_SET_KEYBIT, KEY_1) == 0 &&
+        ioctl(fd, UI_SET_KEYBIT, KEY_2) == 0);
+  return finish_uinput(fd, "NetDisplay test secret", BUS_USB, 0x4e44, 12, 0);
+}
+static int has_bit(int fd, int type, unsigned code) {
+  unsigned long bits[KEY_CNT / (8 * sizeof(unsigned long)) + 1] = {0};
+  unsigned long word = 8 * sizeof(unsigned long);
+  CHECK(ioctl(fd, EVIOCGBIT(type, sizeof(bits)), bits) >= 0);
+  return (int)(bits[code / word] >> (code % word) & 1);
 }
 static void destroy(int fd) {
   CHECK(ioctl(fd, UI_DEV_DESTROY) == 0);
@@ -390,8 +431,8 @@ static void *game_main(void *opaque) {
       .replay = {.length = 200},
       .u.rumble = {.strong_magnitude = 0x8000, .weak_magnitude = 0x2000}};
   g->ok = g->fd >= 0 && ioctl(g->fd, EVIOCSFF, &effect) == 0;
-  struct input_event play = {.type = EV_FF, .code = (uint16_t)effect.id,
-                             .value = 1};
+  struct input_event play = {
+      .type = EV_FF, .code = (uint16_t)effect.id, .value = 1};
   g->ok = g->ok && write(g->fd, &play, sizeof(play)) == sizeof(play);
   atomic_store(&g->done, 1);
   while (!atomic_load(&g->release))
@@ -422,6 +463,7 @@ static void device_phase(struct nd_input_context *input,
   int lid = create_switch("NetDisplay test lid", SW_LID);
   int tablet = create_switch("NetDisplay test tablet mode", SW_TABLET_MODE);
   int buttons = create_buttons();
+  int secret = create_secret();
   usleep(1200000);
 
   /* Drop what is left of the merged-device session. */
@@ -449,6 +491,15 @@ static void device_phase(struct nd_input_context *input,
   CHECK(grabbed("NetDisplay test lid") == 0);
   CHECK(grabbed("NetDisplay test buttons") == 0);
   CHECK(open_node("NetDisplay test lid", 1, NULL, 0) < 0);
+  /* The receiver's own rules: the source never hears of a device denied
+   * there, and grab=0 there keeps a forwarded device working locally. */
+  event(secret, EV_KEY, KEY_1, 1);
+  event(secret, EV_KEY, KEY_1, 0);
+  settle(input, 200);
+  CHECK(!secret_announcements && !mirrored("NetDisplay test secret"));
+  CHECK(grabbed("NetDisplay test secret") == 0);
+  CHECK(mirrored("NetDisplay test tablet mode")->fd >= 0 &&
+        grabbed("NetDisplay test tablet mode") == 0);
 
   /* The mirror starts with the receiver's switch positions. */
   int tablet_mirror = open_node("NetDisplay test tablet mode", 1, NULL, 0);
@@ -484,6 +535,27 @@ static void device_phase(struct nd_input_context *input,
                                {.type = EV_SYN, .code = SYN_REPORT}};
   CHECK(write(keyboard_mirror, led, sizeof(led)) == sizeof(led));
   WAIT(input, uinput_event(keyboard, EV_LED, LED_CAPSL, 1));
+  /* An LED the receiver dropped is neither offered nor set, even when a
+   * source asks for it anyway. */
+  CHECK(has_bit(keyboard_mirror, EV_LED, LED_CAPSL) &&
+        !has_bit(keyboard_mirror, EV_LED, LED_NUML));
+  uint16_t keyboard_handle = mirrored("NetDisplay test keyboard")->handle;
+  const struct {
+    uint16_t code;
+    int value;
+  } forged[] = {{LED_NUML, 1}, {LED_CAPSL, 0}};
+  for (unsigned i = 0; i < 2; i++) {
+    struct ndc_input_output output = {
+        .handle = htons(keyboard_handle),
+        .event = {.type = htons(EV_LED),
+                  .code = htons(forged[i].code),
+                  .value = (int32_t)htonl((uint32_t)forged[i].value)}};
+    CHECK(ndc_send_plain(source_fd, NDC_INPUT_OUTPUT, &output,
+                         sizeof(output)) == 0);
+  }
+  int led_ = 0;
+  WAIT(input, (led_ = uinput_led(keyboard, LED_CAPSL, 0, LED_NUML)) != 0);
+  CHECK(led_ == 1);
 
   /* A hotplugged gamepad keeps its ids and axes, and rumbles. */
   int pad = create_gamepad();
@@ -536,13 +608,18 @@ static void device_phase(struct nd_input_context *input,
   unsigned long props[1] = {0};
   CHECK(ioctl(pen_mirror, EVIOCGPROP(sizeof(props)), props) >= 0 &&
         (props[0] >> INPUT_PROP_POINTER & 1));
+  /* The receiver dropped tilt: not announced, and never sent. */
+  CHECK(has_bit(pen_mirror, EV_ABS, ABS_PRESSURE) &&
+        !has_bit(pen_mirror, EV_ABS, ABS_TILT_X));
   struct input_event stroke[] = {
       {.type = EV_KEY, .code = BTN_TOOL_PEN, .value = 1},
+      {.type = EV_ABS, .code = ABS_TILT_X, .value = 20},
       {.type = EV_ABS, .code = ABS_X, .value = 5000},
       {.type = EV_ABS, .code = ABS_PRESSURE, .value = 2000},
       {.type = EV_SYN, .code = SYN_REPORT}};
   CHECK(write(pen, stroke, sizeof(stroke)) == sizeof(stroke));
   WAIT_EVENT(input, pen_mirror, EV_ABS, ABS_PRESSURE, 2000, -1);
+  CHECK(!tilt_sent);
 
   /* Unplugging a device removes its mirror. */
   close(pad_mirror);
@@ -564,6 +641,7 @@ static void device_phase(struct nd_input_context *input,
   destroy(lid);
   destroy(tablet);
   destroy(buttons);
+  destroy(secret);
   usleep(1200000);
 }
 
@@ -595,8 +673,18 @@ int main(void) {
   struct timeval timeout = {.tv_sec = 2};
   CHECK(setsockopt(sockets[0], SOL_SOCKET, SO_SNDTIMEO, &timeout,
                    sizeof(timeout)) == 0);
+  /* This receiver's own rules, applied before anything is sent. */
+  struct nd_input_rules local_rules = {0};
+  device_rule(&local_rules, NULL, "NetDisplay test keyboard", BUS_USB, 0x4e44,
+              10, "allow drop=LED_NUML");
+  device_rule(&local_rules, NULL, "NetDisplay test secret", BUS_USB, 0x4e44, 12,
+              "deny");
+  device_rule(&local_rules, NULL, "NetDisplay test pen", BUS_USB, 0x056a,
+              0x0374, "allow drop=ABS_TILT_X");
+  device_rule(&local_rules, NULL, "NetDisplay test tablet mode", BUS_HOST,
+              0x4e44, SW_TABLET_MODE + 20, "allow grab=0");
   struct nd_input_context input;
-  CHECK(nd_input_start(&input, 1) == 0);
+  CHECK(nd_input_start(&input, 1, &local_rules) == 0);
   struct nd_channel channel = {.fd = sockets[0]};
   nd_input_session(&input, &channel, 1, 0);
   usleep(200000);
@@ -669,6 +757,7 @@ int main(void) {
   CHECK(atomic_load(&input.quit) && !atomic_load(&input.running));
   nd_input_session(&input, NULL, 0, 0);
   nd_input_stop(&input);
+  nd_input_rules_free(&local_rules);
   close(second);
   close(sockets[0]);
   close(sockets[1]);

@@ -2,6 +2,7 @@
 #ifndef NETDISPLAY_INPUT_RECEIVER_H
 #define NETDISPLAY_INPUT_RECEIVER_H
 #include "control_proto.h"
+#include "input_device.h"
 #include <linux/input.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -42,8 +43,12 @@ struct nd_input_context {
   struct nd_input_dev *devs;
   uint16_t next_handle;
   uint8_t receiver[NDC_UUID_SIZE];
+  const struct nd_input_rules *rules;
 };
-int nd_input_start(struct nd_input_context *ctx, int grab);
+/* rules, which may be NULL, decide what this receiver sends at all; they
+ * must outlive the context. */
+int nd_input_start(struct nd_input_context *ctx, int grab,
+                   const struct nd_input_rules *rules);
 /* devices selects per-device forwarding (NDC_FLAG_INPUT_DEVICES) instead of
  * the merged keyboard/mouse and touchpad devices. */
 void nd_input_session(struct nd_input_context *ctx, struct nd_channel *channel,

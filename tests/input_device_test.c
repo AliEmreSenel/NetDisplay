@@ -72,8 +72,8 @@ static void effects(void) {
   CHECK(nd_input_effect_decode(&out, &wire) == 0);
   CHECK(out.direction == 0x4000 && out.u.periodic.waveform == FF_SINE &&
         out.u.periodic.period == 100 && out.u.periodic.magnitude == -2000 &&
-        out.u.periodic.envelope.fade_level == 9 &&
-        !out.u.periodic.custom_len && !out.u.periodic.custom_data);
+        out.u.periodic.envelope.fade_level == 9 && !out.u.periodic.custom_len &&
+        !out.u.periodic.custom_data);
 
   memset(&in, 0, sizeof(in));
   in.type = FF_SPRING;
@@ -117,9 +117,14 @@ static void rules(void) {
   CHECK(nd_uuid_parse(other, OTHER) == 0);
   CHECK(!nd_input_rule_match(&r, receiver, device));
 
-  const char *bad[] = {"*", "* maybe", "bogus allow", "*/bogus allow",
-                       "* allow drop=KEY_NOPE", "* allow drop=EV_SYN",
-                       "* allow drop=FF_RUMBLE", "* allow grab=2",
+  const char *bad[] = {"*",
+                       "* maybe",
+                       "bogus allow",
+                       "*/bogus allow",
+                       "* allow drop=KEY_NOPE",
+                       "* allow drop=EV_SYN",
+                       "* allow drop=FF_RUMBLE",
+                       "* allow grab=2",
                        "* allow loud"};
   for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
     CHECK(nd_input_rule_parse(&r, bad[i], error, sizeof(error)) < 0 &&
@@ -137,7 +142,8 @@ static void rules(void) {
   CHECK(r.count == 4);
 
   const struct nd_input_rule *all = &r.rules[0];
-  CHECK(nd_bit_test(all->drop_key, KEY_SLEEP) && !nd_bit_test(all->drop_key, KEY_A));
+  CHECK(nd_bit_test(all->drop_key, KEY_SLEEP) &&
+        !nd_bit_test(all->drop_key, KEY_A));
   CHECK(nd_bit_test(all->drop_sw, SW_LID) && (all->drop_types >> EV_FF & 1));
 
   /* A device id beats a receiver id, both beat neither. */
@@ -152,6 +158,59 @@ static void rules(void) {
   CHECK(nd_input_rule_match(&r, other, other) == &r.rules[4]);
   nd_input_rules_free(&r);
   CHECK(!r.rules && !r.count);
+}
+
+/* What a receiver's rule drops never reaches the source. */
+static void strip(void) {
+  struct nd_input_rules r = {0};
+  char error[160];
+  CHECK(nd_input_rule_parse(&r,
+                            "* allow drop=KEY_SLEEP,ABS_TILT_X,LED_NUML,EV_SW,"
+                            "EV_FF",
+                            error, sizeof(error)) == 0);
+  struct ndc_input_device d, before;
+  memset(&d, 0, sizeof(d));
+  const uint16_t types[] = {EV_KEY, EV_REP, EV_ABS, EV_SW, EV_LED, EV_FF};
+  for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); i++)
+    nd_bit_set(d.ev, types[i]);
+  nd_bit_set(d.key, KEY_A);
+  nd_bit_set(d.key, KEY_SLEEP);
+  nd_bit_set(d.abs, ABS_X);
+  nd_bit_set(d.abs, ABS_TILT_X);
+  d.axis_count = 2;
+  nd_bit_set(d.sw, SW_LID);
+  nd_bit_set(d.sw_state, SW_LID);
+  nd_bit_set(d.led, LED_CAPSL);
+  nd_bit_set(d.led, LED_NUML);
+  nd_bit_set(d.ff, FF_RUMBLE);
+  d.ff_effects = htons(16);
+  before = d;
+  CHECK(nd_input_device_strip(&d, NULL) == 1 &&
+        !memcmp(&d, &before, sizeof(d)));
+
+  CHECK(nd_input_device_strip(&d, &r.rules[0]) == 1);
+  CHECK(nd_bit_test(d.key, KEY_A) && !nd_bit_test(d.key, KEY_SLEEP) &&
+        nd_bit_test(d.ev, EV_REP));
+  CHECK(d.axis_count == 1 && nd_bit_test(d.abs, ABS_X) &&
+        !nd_bit_test(d.abs, ABS_TILT_X));
+  CHECK(!nd_bit_test(d.ev, EV_SW) && !nd_bit_test(d.sw, SW_LID) &&
+        !nd_bit_test(d.sw_state, SW_LID));
+  CHECK(nd_bit_test(d.led, LED_CAPSL) && !nd_bit_test(d.led, LED_NUML));
+  CHECK(!nd_bit_test(d.ev, EV_FF) && !nd_bit_test(d.ff, FF_RUMBLE) &&
+        !d.ff_effects);
+  CHECK(nd_input_rule_drops(&r.rules[0], EV_SW, SW_TABLET_MODE) &&
+        nd_input_rule_drops(&r.rules[0], EV_SW, 0xffff) &&
+        !nd_input_rule_drops(&r.rules[0], EV_KEY, 0xffff) &&
+        !nd_input_rule_drops(NULL, EV_KEY, KEY_SLEEP));
+
+  /* A sleep button has nothing left, so it stays on the receiver. */
+  memset(&d, 0, sizeof(d));
+  nd_bit_set(d.ev, EV_KEY);
+  nd_bit_set(d.ev, EV_REP);
+  nd_bit_set(d.key, KEY_SLEEP);
+  CHECK(nd_input_device_strip(&d, &r.rules[0]) == 0 &&
+        !nd_bit_test(d.ev, EV_KEY) && !nd_bit_test(d.ev, EV_REP));
+  nd_input_rules_free(&r);
 }
 
 /* Every input_device= line shipped in an example config must parse. */
@@ -179,8 +238,9 @@ int main(int argc, char **argv) {
   effects();
   names();
   rules();
+  strip();
   for (int i = 1; i < argc; i++)
     example_rules(argv[i]);
-  puts("input device ids, effects, names and source rules passed");
+  puts("input device ids, effects, names, rules and stripping passed");
   return 0;
 }

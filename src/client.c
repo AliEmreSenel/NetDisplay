@@ -56,6 +56,7 @@ struct client_cfg {
     int width, height, refresh_hz;
   } display[NDC_MAX_DISPLAYS];
   int display_count;
+  struct nd_input_rules input_rules;
 };
 static void cfg_defaults(struct client_cfg *c) {
   memset(c, 0, sizeof(*c));
@@ -146,6 +147,13 @@ static void load_cfg(const char *path, struct client_cfg *c, int required) {
       snprintf(c->vaapi_device, sizeof(c->vaapi_device), "%s", v);
     else if (!strcmp(k, "backlight_device"))
       snprintf(c->backlight_device, sizeof(c->backlight_device), "%s", v);
+    else if (!strcmp(k, "input_device")) {
+      char error[160];
+      if (nd_input_rule_parse(&c->input_rules, v, error, sizeof(error)) < 0) {
+        fprintf(stderr, "%s in %s\n", error, path);
+        exit(2);
+      }
+    }
   }
   fclose(f);
   if (!c->host[0] || c->port <= 0 || c->port > 65535) {
@@ -952,7 +960,8 @@ int main(int argc, char **argv) {
   const char *cfg_path =
       explicit_config ? argv[config_arg]
                       : default_config_path(default_cfg, sizeof(default_cfg));
-  struct client_cfg cfg;
+  /* Static: the input thread reads its rules until the atexit handler. */
+  static struct client_cfg cfg;
   load_cfg(cfg_path, &cfg, explicit_config);
   if (network_test) {
     int result = run_network_test(&cfg);
@@ -966,7 +975,7 @@ int main(int argc, char **argv) {
   sigaction(SIGUSR1, &stop_action, NULL);
   sigaction(SIGTERM, &stop_action, NULL);
   sigaction(SIGHUP, &stop_action, NULL);
-  if (nd_input_start(&input, cfg.grab_input) < 0)
+  if (nd_input_start(&input, cfg.grab_input, &cfg.input_rules) < 0)
     die("start local input");
   atexit(stop_local_input);
 

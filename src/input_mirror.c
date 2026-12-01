@@ -12,157 +12,6 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-static int parse_id(const char *text, uint8_t uuid[NDC_UUID_SIZE],
-                    unsigned char *any) {
-  *any = !strcmp(text, "*");
-  return *any ? 0 : nd_uuid_parse(uuid, text);
-}
-
-static uint8_t *drop_map(struct nd_input_rule *rule, uint16_t type,
-                         unsigned *bits) {
-  switch (type) {
-  case EV_KEY:
-    *bits = NDC_INPUT_KEY_BITS;
-    return rule->drop_key;
-  case EV_REL:
-    *bits = NDC_INPUT_REL_BITS;
-    return rule->drop_rel;
-  case EV_ABS:
-    *bits = NDC_INPUT_ABS_BITS;
-    return rule->drop_abs;
-  case EV_MSC:
-    *bits = NDC_INPUT_MSC_BITS;
-    return rule->drop_msc;
-  case EV_SW:
-    *bits = NDC_INPUT_SW_BITS;
-    return rule->drop_sw;
-  case EV_LED:
-    *bits = NDC_INPUT_LED_BITS;
-    return rule->drop_led;
-  default:
-    return NULL;
-  }
-}
-
-static int parse_drops(struct nd_input_rule *rule, char *list, char *error,
-                       size_t error_size) {
-  char *save = NULL;
-  for (char *name = strtok_r(list, ",", &save); name;
-       name = strtok_r(NULL, ",", &save)) {
-    uint16_t type, code;
-    unsigned bits = 0;
-    if (nd_input_name_lookup(name, &type, &code) < 0) {
-      snprintf(error, error_size, "unknown input event name %s", name);
-      return -1;
-    }
-    if (code == 0xffff && type != EV_SYN && type < 32) {
-      rule->drop_types |= 1u << type;
-      continue;
-    }
-    uint8_t *map = drop_map(rule, type, &bits);
-    if (!map || code == 0xffff || code >= bits) {
-      snprintf(error, error_size, "cannot drop %s", name);
-      return -1;
-    }
-    nd_bit_set(map, code);
-  }
-  return 0;
-}
-
-int nd_input_rule_parse(struct nd_input_rules *rules, const char *value,
-                        char *error, size_t error_size) {
-  char copy[1024];
-  if (strlen(value) >= sizeof(copy)) {
-    snprintf(error, error_size, "input_device rule too long");
-    return -1;
-  }
-  snprintf(copy, sizeof(copy), "%s", value);
-  struct nd_input_rule rule;
-  memset(&rule, 0, sizeof(rule));
-  char *save = NULL;
-  char *match = strtok_r(copy, " \t", &save);
-  char *action = match ? strtok_r(NULL, " \t", &save) : NULL;
-  if (!match || !action || strlen(match) >= sizeof(rule.match)) {
-    snprintf(error, error_size,
-             "input_device needs [<receiver>/]<device> allow|deny");
-    return -1;
-  }
-  snprintf(rule.match, sizeof(rule.match), "%s", match);
-  char *slash = strchr(match, '/');
-  if (slash)
-    *slash = 0;
-  if (parse_id(slash ? match : "*", rule.receiver, &rule.any_receiver) < 0 ||
-      parse_id(slash ? slash + 1 : match, rule.device, &rule.any_device) < 0) {
-    snprintf(error, error_size, "input_device id %s is not * or a UUID",
-             rule.match);
-    return -1;
-  }
-  if (!strcmp(action, "deny"))
-    rule.deny = 1;
-  else if (strcmp(action, "allow")) {
-    snprintf(error, error_size, "input_device action must be allow or deny");
-    return -1;
-  }
-  for (char *option = strtok_r(NULL, " \t", &save); option;
-       option = strtok_r(NULL, " \t", &save)) {
-    if (!strncmp(option, "drop=", 5)) {
-      if (parse_drops(&rule, option + 5, error, error_size) < 0)
-        return -1;
-    } else if (!strcmp(option, "grab=0") || !strcmp(option, "grab=1")) {
-      rule.no_grab = option[5] == '0';
-    } else {
-      snprintf(error, error_size, "unknown input_device option %s", option);
-      return -1;
-    }
-  }
-  struct nd_input_rule *grown =
-      realloc(rules->rules, (rules->count + 1) * sizeof(*grown));
-  if (!grown) {
-    snprintf(error, error_size, "out of memory");
-    return -1;
-  }
-  rules->rules = grown;
-  rules->rules[rules->count++] = rule;
-  return 0;
-}
-
-const struct nd_input_rule *
-nd_input_rule_match(const struct nd_input_rules *rules,
-                    const uint8_t receiver[NDC_UUID_SIZE],
-                    const uint8_t device[NDC_UUID_SIZE]) {
-  const struct nd_input_rule *best = NULL;
-  int best_score = -1;
-  for (size_t i = 0; i < rules->count; i++) {
-    const struct nd_input_rule *r = &rules->rules[i];
-    if ((!r->any_receiver && memcmp(r->receiver, receiver, NDC_UUID_SIZE)) ||
-        (!r->any_device && memcmp(r->device, device, NDC_UUID_SIZE)))
-      continue;
-    int score = (!r->any_device) * 2 + !r->any_receiver;
-    if (score >= best_score) {
-      best = r;
-      best_score = score;
-    }
-  }
-  return best;
-}
-
-void nd_input_rules_free(struct nd_input_rules *rules) {
-  free(rules->rules);
-  rules->rules = NULL;
-  rules->count = 0;
-}
-
-static int dropped(const struct nd_input_rule *rule, uint16_t type,
-                   uint16_t code) {
-  if (!rule)
-    return 0;
-  if (type < 32 && (rule->drop_types >> type & 1))
-    return 1;
-  unsigned bits = 0;
-  const uint8_t *map = drop_map((struct nd_input_rule *)rule, type, &bits);
-  return map && code < bits && nd_bit_test(map, code);
-}
-
 void nd_input_mirror_init(struct nd_input_mirror *mirror,
                           const struct nd_input_rules *rules, const char *peer,
                           unsigned serial, nd_input_mirror_send send,
@@ -215,27 +64,34 @@ static int create_mirror(const struct nd_input_mirror *mirror,
   if (effects > FF_MAX_EFFECTS)
     effects = FF_MAX_EFFECTS;
   const struct capability caps[] = {
-      {EV_KEY, d->key, KEY_CNT < NDC_INPUT_KEY_BITS ? KEY_CNT : NDC_INPUT_KEY_BITS,
+      {EV_KEY, d->key,
+       KEY_CNT < NDC_INPUT_KEY_BITS ? KEY_CNT : NDC_INPUT_KEY_BITS,
        UI_SET_KEYBIT},
-      {EV_REL, d->rel, REL_CNT < NDC_INPUT_REL_BITS ? REL_CNT : NDC_INPUT_REL_BITS,
+      {EV_REL, d->rel,
+       REL_CNT < NDC_INPUT_REL_BITS ? REL_CNT : NDC_INPUT_REL_BITS,
        UI_SET_RELBIT},
-      {EV_MSC, d->msc, MSC_CNT < NDC_INPUT_MSC_BITS ? MSC_CNT : NDC_INPUT_MSC_BITS,
+      {EV_MSC, d->msc,
+       MSC_CNT < NDC_INPUT_MSC_BITS ? MSC_CNT : NDC_INPUT_MSC_BITS,
        UI_SET_MSCBIT},
       {EV_SW, d->sw, SW_CNT < NDC_INPUT_SW_BITS ? SW_CNT : NDC_INPUT_SW_BITS,
        UI_SET_SWBIT},
-      {EV_LED, d->led, LED_CNT < NDC_INPUT_LED_BITS ? LED_CNT : NDC_INPUT_LED_BITS,
+      {EV_LED, d->led,
+       LED_CNT < NDC_INPUT_LED_BITS ? LED_CNT : NDC_INPUT_LED_BITS,
        UI_SET_LEDBIT},
-      {EV_FF, d->ff, effects ? (FF_CNT < NDC_INPUT_FF_BITS ? FF_CNT : NDC_INPUT_FF_BITS) : 0,
+      {EV_FF, d->ff,
+       effects ? (FF_CNT < NDC_INPUT_FF_BITS ? FF_CNT : NDC_INPUT_FF_BITS) : 0,
        UI_SET_FFBIT},
   };
   /* Miscellaneous events alone do not make a useful device. */
   unsigned useful = 0, keys = 0;
   for (unsigned c = 0; c < sizeof(caps) / sizeof(caps[0]); c++) {
-    if (!nd_bit_test(d->ev, caps[c].type) || dropped(rule, caps[c].type, 0xffff))
+    if (!nd_bit_test(d->ev, caps[c].type) ||
+        nd_input_rule_drops(rule, caps[c].type, 0xffff))
       continue;
     int typed = 0;
     for (unsigned code = 0; code < caps[c].count; code++) {
-      if (!nd_bit_test(caps[c].bits, code) || dropped(rule, caps[c].type, (uint16_t)code))
+      if (!nd_bit_test(caps[c].bits, code) ||
+          nd_input_rule_drops(rule, caps[c].type, (uint16_t)code))
         continue;
       if ((!typed && ioctl(fd, UI_SET_EVBIT, caps[c].type) < 0) ||
           ioctl(fd, caps[c].request, code) < 0)
@@ -245,11 +101,12 @@ static int create_mirror(const struct nd_input_mirror *mirror,
       keys += caps[c].type == EV_KEY;
     }
   }
-  if (nd_bit_test(d->ev, EV_ABS) && !dropped(rule, EV_ABS, 0xffff)) {
+  if (nd_bit_test(d->ev, EV_ABS) &&
+      !nd_input_rule_drops(rule, EV_ABS, 0xffff)) {
     int typed = 0;
     for (unsigned i = 0; i < axis_count; i++) {
       uint16_t code = ntohs(axes[i].code);
-      if (dropped(rule, EV_ABS, code))
+      if (nd_input_rule_drops(rule, EV_ABS, code))
         continue;
       struct uinput_abs_setup setup = {
           .code = code,
@@ -258,9 +115,11 @@ static int create_mirror(const struct nd_input_mirror *mirror,
                       .maximum = (int32_t)ntohl((uint32_t)axes[i].maximum),
                       .fuzz = (int32_t)ntohl((uint32_t)axes[i].fuzz),
                       .flat = (int32_t)ntohl((uint32_t)axes[i].flat),
-                      .resolution = (int32_t)ntohl((uint32_t)axes[i].resolution)}};
+                      .resolution =
+                          (int32_t)ntohl((uint32_t)axes[i].resolution)}};
       if ((!typed && ioctl(fd, UI_SET_EVBIT, EV_ABS) < 0) ||
-          ioctl(fd, UI_SET_ABSBIT, code) < 0 || ioctl(fd, UI_ABS_SETUP, &setup) < 0)
+          ioctl(fd, UI_SET_ABSBIT, code) < 0 ||
+          ioctl(fd, UI_ABS_SETUP, &setup) < 0)
         goto fail;
       typed = 1;
       useful++;
@@ -273,7 +132,8 @@ static int create_mirror(const struct nd_input_mirror *mirror,
   }
   if (keys && nd_bit_test(d->ev, EV_REP) && ioctl(fd, UI_SET_EVBIT, EV_REP) < 0)
     goto fail;
-  for (unsigned prop = 0; prop < INPUT_PROP_CNT && prop < NDC_INPUT_PROP_BITS; prop++)
+  for (unsigned prop = 0; prop < INPUT_PROP_CNT && prop < NDC_INPUT_PROP_BITS;
+       prop++)
     if (nd_bit_test(d->props, prop) && ioctl(fd, UI_SET_PROPBIT, prop) < 0)
       goto fail;
   /* The receiver recognises its own mirrors by this prefix and skips them. */
@@ -297,8 +157,9 @@ static int create_mirror(const struct nd_input_mirror *mirror,
   if (nd_bit_test(d->ev, EV_SW))
     for (unsigned code = 0; code < SW_CNT && code < NDC_INPUT_SW_BITS; code++)
       if (nd_bit_test(d->sw, code) && nd_bit_test(d->sw_state, code) &&
-          !dropped(rule, EV_SW, (uint16_t)code))
-        initial[n++] = (struct input_event){.type = EV_SW, .code = (uint16_t)code, .value = 1};
+          !nd_input_rule_drops(rule, EV_SW, (uint16_t)code))
+        initial[n++] = (struct input_event){
+            .type = EV_SW, .code = (uint16_t)code, .value = 1};
   if (n) {
     initial[n++] = (struct input_event){.type = EV_SYN, .code = SYN_REPORT};
     (void)!write(fd, initial, n * sizeof(initial[0]));
@@ -315,8 +176,9 @@ static int send_status(struct nd_input_mirror *mirror, uint16_t handle,
                        uint16_t flags) {
   struct ndc_input_status status = {.handle = htons(handle),
                                     .flags = htons(flags)};
-  return mirror->send(mirror->opaque, NDC_INPUT_STATUS, &status,
-                      sizeof(status)) ? -1 : 0;
+  return mirror->send(mirror->opaque, NDC_INPUT_STATUS, &status, sizeof(status))
+             ? -1
+             : 0;
 }
 
 static int finish_device(struct nd_input_mirror *mirror) {
@@ -341,7 +203,8 @@ static int finish_device(struct nd_input_mirror *mirror) {
     slot->fd = create_mirror(mirror, d, mirror->axes, mirror->axes_received,
                              rule, slot->handle);
     if (slot->fd >= 0) {
-      flags = NDC_INPUT_ACCEPTED | (rule && rule->no_grab ? NDC_INPUT_NO_GRAB : 0);
+      flags =
+          NDC_INPUT_ACCEPTED | (rule && rule->no_grab ? NDC_INPUT_NO_GRAB : 0);
       snprintf(verdict, sizeof(verdict), "mirrored%s%s%s",
                rule ? " by rule " : "", rule ? rule->match : "",
                rule && rule->no_grab ? ", not grabbed" : "");
@@ -425,7 +288,7 @@ static int inject(struct nd_input_mirror *mirror, const uint8_t *payload,
     uint16_t type = ntohs(e.type), code = ntohs(e.code);
     if ((type != EV_SYN && type != EV_KEY && type != EV_REL && type != EV_ABS &&
          type != EV_MSC && type != EV_SW) ||
-        dropped(device->rule, type, code))
+        nd_input_rule_drops(device->rule, type, code))
       continue;
     events[n++] = (struct input_event){
         .type = type, .code = code, .value = (int32_t)ntohl((uint32_t)e.value)};
@@ -456,10 +319,12 @@ int nd_input_mirror_message(struct nd_input_mirror *mirror, uint16_t type,
     return 0;
   }
   case NDC_INPUT_DEVICE:
-    return len == sizeof(struct ndc_input_device) ? start_device(mirror, payload)
-                                                  : -1;
+    return len == sizeof(struct ndc_input_device)
+               ? start_device(mirror, payload)
+               : -1;
   case NDC_INPUT_AXIS:
-    return len == sizeof(struct ndc_input_axis) ? add_axis(mirror, payload) : -1;
+    return len == sizeof(struct ndc_input_axis) ? add_axis(mirror, payload)
+                                                : -1;
   case NDC_INPUT_REMOVE: {
     struct ndc_input_remove remove;
     if (len != sizeof(remove))
@@ -510,7 +375,8 @@ int nd_input_mirror_output(struct nd_input_mirror *mirror, int fd) {
       upload.retval = 0;
       if (nd_input_effect_decode(&check, &wire) < 0)
         upload.retval = -EINVAL;
-      else if (mirror->send(mirror->opaque, NDC_INPUT_EFFECT, &wire, sizeof(wire)))
+      else if (mirror->send(mirror->opaque, NDC_INPUT_EFFECT, &wire,
+                            sizeof(wire)))
         failed = 1;
       (void)ioctl(fd, UI_END_FF_UPLOAD, &upload);
     } else if (ev.type == EV_UINPUT && ev.code == UI_FF_ERASE) {
@@ -531,7 +397,8 @@ int nd_input_mirror_output(struct nd_input_mirror *mirror, int fd) {
           .event = {.type = htons(ev.type),
                     .code = htons(ev.code),
                     .value = (int32_t)htonl((uint32_t)ev.value)}};
-      if (mirror->send(mirror->opaque, NDC_INPUT_OUTPUT, &output, sizeof(output)))
+      if (mirror->send(mirror->opaque, NDC_INPUT_OUTPUT, &output,
+                       sizeof(output)))
         failed = 1;
     }
   }

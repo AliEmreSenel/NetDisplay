@@ -74,6 +74,8 @@ input_enabled=0
 #   grab=0 keeps a forwarded device working on the receiver too. Otherwise a
 #          grabbing receiver delivers dropped keys to neither machine.
 # Denied devices are never grabbed and keep working on the receiver.
+# Receivers filter with the same rules in client.conf before sending, so a
+# device must pass both.
 #
 # Power, sleep and radio keys and switches such as a laptop lid act on the
 # machine that sees them; this default keeps them off the source.

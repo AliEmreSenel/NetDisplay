@@ -1,5 +1,6 @@
 # Portable receiver defaults. The file is optional: running netdisplay-client
-# with no arguments uses these defaults even when no config exists.
+# with no arguments uses these defaults even when no config exists, except
+# that input_device= rules apply only when written here.
 host=auto
 port=5001
 
@@ -41,6 +42,28 @@ want_input=1
 # The source decides per device: devices it denies or marks grab=0 are never
 # grabbed, so they keep working here.
 grab_input=1
+
+# What this receiver sends, decided here before anything leaves the machine.
+# The rules read like the source's own:
+#   input_device=[<receiver-id>/]<device-id> allow|deny [drop=NAME,...] [grab=0]
+# The log prints this receiver's id at start and an input_device=<id> for
+# every device. The receiver id, if given, is this machine's own, so one rule
+# set can serve several receivers. * matches any id; a device id is more
+# specific than a receiver id, and among equally specific rules the last one
+# wins. A device no rule matches is sent whole, and the source's rules apply
+# on top.
+#   deny   The device is never read, grabbed or announced; the source does
+#          not learn it exists.
+#   drop=  Evdev names such as KEY_SLEEP or SW_LID, or a type such as EV_SW.
+#          They are left out of the announcement and never sent, and the
+#          source cannot set LEDs or force feedback dropped here. A device
+#          with nothing left stays local, like a denied one.
+#   grab=0 Keeps a sent device working here too. Otherwise dropped keys of a
+#          grabbed device reach neither machine.
+#
+# Power, sleep and radio keys and switches such as the lid act on this
+# machine, whatever the source allows.
+input_device=* allow drop=KEY_POWER,KEY_POWER2,KEY_SLEEP,KEY_SUSPEND,KEY_WAKEUP,KEY_RESTART,KEY_WLAN,KEY_BLUETOOTH,KEY_UWB,KEY_WWAN,KEY_RFKILL,EV_SW
 reconnect_ms=500
 
 # Send batteries, chargers, and their available read-only attributes to the source.
